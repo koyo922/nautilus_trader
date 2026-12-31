@@ -1902,16 +1902,22 @@ async fn test_spot_domain_request_trades() {
     let all = result.unwrap();
     assert!(!all.is_empty());
 
-    // `ts_init` is stamped per request and differs between the two calls, so
-    // compare the most recent trades by trade id rather than by value
     let limited = client
         .request_trades(instrument_id, None, None, Some(3))
         .await
         .unwrap();
     assert_eq!(limited.len(), 3);
-    let recent_ids: Vec<_> = all[all.len() - 3..].iter().map(|t| t.trade_id).collect();
-    let limited_ids: Vec<_> = limited.iter().map(|t| t.trade_id).collect();
-    assert_eq!(limited_ids, recent_ids);
+    assert_eq!(limited, all[all.len() - 3..]);
+
+    // Rows carry their own time, so a past `end` keeps them in the response window
+    let end = Timestamp::from_second(1_762_795_480).unwrap();
+    let past = client
+        .request_trades(instrument_id, None, Some(end), None)
+        .await
+        .unwrap();
+    assert_eq!(past.len(), 4);
+    assert!(past.iter().all(|t| t.ts_init == t.ts_event));
+    assert!(past[3].ts_init <= UnixNanos::from(1_762_795_480_000_000_000));
 }
 
 #[rstest]
@@ -1948,11 +1954,19 @@ async fn test_spot_domain_request_bars() {
     // Create a BarType for 1-minute bars (normalized to BTC)
     let bar_type = BarType::from("BTC/USDT.KRAKEN-1-MINUTE-LAST-INTERNAL");
 
-    let result = client.request_bars(bar_type, None, None, None).await;
+    let end = Timestamp::from_second(1_762_777_140).unwrap();
+    let result = client.request_bars(bar_type, None, Some(end), None).await;
     assert!(result.is_ok(), "Failed to request bars: {result:?}");
 
     let bars = result.unwrap();
-    assert!(!bars.is_empty());
+    let times: Vec<_> = bars.iter().map(|b| (b.ts_event, b.ts_init)).collect();
+    let expected = [1_762_777_020, 1_762_777_080, 1_762_777_140].map(|open: u64| {
+        (
+            UnixNanos::from(open * 1_000_000_000),
+            UnixNanos::from((open + 60) * 1_000_000_000),
+        )
+    });
+    assert_eq!(times, expected);
 }
 
 #[rstest]
@@ -3257,8 +3271,9 @@ async fn test_futures_domain_request_trades() {
     let instrument_id = InstrumentId::from("PF_ETHUSD.KRAKEN");
 
     // Count-only requests fetch the most recent page with `sort=desc`
+    let end = Timestamp::from_millisecond(1_764_206_270_368).unwrap();
     let trades = client
-        .request_trades(instrument_id, None, None, None)
+        .request_trades(instrument_id, None, Some(end), None)
         .await
         .expect("Failed to request futures trades");
 
@@ -3278,6 +3293,8 @@ async fn test_futures_domain_request_trades() {
         trades.windows(2).all(|w| w[0].ts_event <= w[1].ts_event),
         "count-only futures trades must be ascending by ts_event"
     );
+    assert!(trades.iter().all(|t| t.ts_init == t.ts_event));
+    assert!(trades[trades.len() - 1].ts_init <= UnixNanos::from(1_764_206_270_368_000_000));
 
     // A count-only limit keeps the most recent trade (tail after reversal)
     let limited = client
@@ -3440,11 +3457,19 @@ async fn test_futures_domain_request_bars() {
 
     let bar_type = BarType::from("PI_XBTUSD.KRAKEN-1-HOUR-LAST-INTERNAL");
 
-    let result = client.request_bars(bar_type, None, None, None).await;
+    let end = Timestamp::from_second(1_731_722_400).unwrap();
+    let result = client.request_bars(bar_type, None, Some(end), None).await;
     assert!(result.is_ok(), "Failed to request futures bars: {result:?}");
 
     let bars = result.unwrap();
-    assert!(!bars.is_empty());
+    let times: Vec<_> = bars.iter().map(|b| (b.ts_event, b.ts_init)).collect();
+    let expected = [1_731_715_200, 1_731_718_800, 1_731_722_400].map(|open: u64| {
+        (
+            UnixNanos::from(open * 1_000_000_000),
+            UnixNanos::from((open + 3_600) * 1_000_000_000),
+        )
+    });
+    assert_eq!(times, expected);
 }
 
 #[rstest]
@@ -3568,8 +3593,9 @@ async fn test_futures_domain_request_funding_rates() {
     client.cache_instruments(&instruments);
 
     let instrument_id = InstrumentId::from("PF_ETHUSD.KRAKEN");
+    let end = Timestamp::from_second(1_752_220_800).unwrap();
     let result = client
-        .request_funding_rates(instrument_id, None, None, None)
+        .request_funding_rates(instrument_id, None, Some(end), None)
         .await;
     assert!(
         result.is_ok(),
@@ -3584,6 +3610,8 @@ async fn test_futures_domain_request_funding_rates() {
     // Rates are returned in ascending chronological order (oldest first)
     assert!(rates[0].ts_event < rates[1].ts_event);
     assert!(rates[1].ts_event < rates[2].ts_event);
+    assert!(rates.iter().all(|r| r.ts_init == r.ts_event));
+    assert_eq!(rates[2].ts_init, UnixNanos::from(1_752_220_800_000_000_000));
 }
 
 #[rstest]

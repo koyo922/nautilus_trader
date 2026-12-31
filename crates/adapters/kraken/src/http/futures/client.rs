@@ -33,7 +33,7 @@ use nautilus_core::{
     AtomicMap, AtomicTime, UUID4, nanos::UnixNanos, time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{Bar, BarType, BookOrder, FundingRateUpdate, TradeTick},
+    data::{Bar, BarType, BookOrder, FundingRateUpdate, TradeTick, bar::get_bar_interval_ns},
     enums::{
         AccountType, BookType, CurrencyType, MarketStatusAction, OrderSide, OrderType, TimeInForce,
         TriggerType,
@@ -1507,7 +1507,6 @@ impl KrakenFuturesHttpClient {
             })?;
 
         let raw_symbol = instrument.raw_symbol().to_string();
-        let ts_init = self.generate_ts_init();
 
         let since = start.map(|dt| dt.as_millisecond());
         let before = end.map(|dt| dt.as_millisecond());
@@ -1525,8 +1524,12 @@ impl KrakenFuturesHttpClient {
 
         for element in &response.elements {
             let execution = &element.event.execution.execution;
-            match parse_futures_public_execution(execution, &instrument, ts_init) {
-                Ok(trade_tick) => trades.push(trade_tick),
+            match parse_futures_public_execution(execution, &instrument, UnixNanos::default()) {
+                Ok(mut trade_tick) => {
+                    // The data engine trims responses on `ts_init`
+                    trade_tick.ts_init = trade_tick.ts_event;
+                    trades.push(trade_tick);
+                }
                 Err(e) => {
                     log::warn!("Failed to parse futures trade tick: {e}");
                 }
@@ -1560,10 +1563,10 @@ impl KrakenFuturesHttpClient {
             })?;
 
         let raw_symbol = instrument.raw_symbol().to_string();
-        let ts_init = self.generate_ts_init();
         let tick_type = "trade";
         let resolution = bar_type_to_futures_resolution(bar_type)
             .map_err(|e| KrakenHttpError::ParseError(e.to_string()))?;
+        let interval_ns = get_bar_interval_ns(&bar_type);
 
         // Kraken Futures OHLC API expects Unix timestamp in seconds
         let from = start.map(|dt| dt.as_second());
@@ -1589,8 +1592,11 @@ impl KrakenFuturesHttpClient {
                 count: 0,
             };
 
-            match parse_bar(&ohlc, &instrument, bar_type, ts_init) {
-                Ok(bar) => {
+            match parse_bar(&ohlc, &instrument, bar_type, UnixNanos::default()) {
+                Ok(mut bar) => {
+                    // The data engine trims responses on `ts_init`
+                    bar.ts_init = bar.ts_event + interval_ns;
+
                     if let Some(end_nanos) = end_ns
                         && bar.ts_event.as_u64() > end_nanos
                     {
@@ -1718,7 +1724,8 @@ impl KrakenFuturesHttpClient {
                 None,
                 None,
                 ts_event,
-                ts_init,
+                // The data engine trims responses on `ts_init`
+                ts_event,
             ));
 
             if let Some(lim) = limit

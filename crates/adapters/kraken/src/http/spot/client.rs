@@ -35,7 +35,7 @@ use nautilus_core::{
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{Bar, BarType, BookOrder, TradeTick},
+    data::{Bar, BarType, BookOrder, TradeTick, bar::get_bar_interval_ns},
     enums::{
         AccountType, AvgPxReconciliation, BookType, CurrencyType, MarketStatusAction, OrderSide,
         OrderType, PositionSide, TimeInForce, TriggerType,
@@ -1985,7 +1985,6 @@ impl KrakenSpotHttpClient {
 
         let raw_symbol = instrument.raw_symbol().to_string();
         let asset_class = Self::asset_class_for(&instrument);
-        let ts_init = self.generate_ts_init();
 
         // Kraken trades API expects nanoseconds since epoch as string
         let since = start.map(|dt| u64::try_from(dt.as_nanosecond()).unwrap_or(0).to_string());
@@ -1999,8 +1998,11 @@ impl KrakenSpotHttpClient {
 
         for (_pair_name, trade_arrays) in &response.data {
             for trade_array in trade_arrays {
-                match parse_trade_tick_from_array(trade_array, &instrument, ts_init) {
-                    Ok(trade_tick) => {
+                match parse_trade_tick_from_array(trade_array, &instrument, UnixNanos::default()) {
+                    Ok(mut trade_tick) => {
+                        // The data engine trims responses on `ts_init`
+                        trade_tick.ts_init = trade_tick.ts_event;
+
                         if let Some(end_nanos) = end_ns
                             && trade_tick.ts_event.as_u64() > end_nanos
                         {
@@ -2042,12 +2044,12 @@ impl KrakenSpotHttpClient {
 
         let raw_symbol = instrument.raw_symbol().to_string();
         let asset_class = Self::asset_class_for(&instrument);
-        let ts_init = self.generate_ts_init();
 
         let interval = Some(
             bar_type_to_spot_interval(bar_type)
                 .map_err(|e| KrakenHttpError::ParseError(e.to_string()))?,
         );
+        let interval_ns = get_bar_interval_ns(&bar_type);
 
         // Kraken OHLC API expects Unix timestamp in seconds
         let since = start.map(|dt| dt.as_second());
@@ -2078,8 +2080,11 @@ impl KrakenSpotHttpClient {
                     count: ohlc_array[7].as_i64().unwrap_or(0),
                 };
 
-                match parse_bar(&ohlc, &instrument, bar_type, ts_init) {
-                    Ok(bar) => {
+                match parse_bar(&ohlc, &instrument, bar_type, UnixNanos::default()) {
+                    Ok(mut bar) => {
+                        // The data engine trims responses on `ts_init`
+                        bar.ts_init = bar.ts_event + interval_ns;
+
                         if let Some(end_nanos) = end_ns
                             && bar.ts_event.as_u64() > end_nanos
                         {
