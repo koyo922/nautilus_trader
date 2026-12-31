@@ -160,10 +160,28 @@ pub async fn read_parquet_from_object_store(
     object_store: Arc<dyn ObjectStore>,
     path: &ObjectPath,
 ) -> anyhow::Result<(Vec<RecordBatch>, Arc<Schema>)> {
+    read_parquet_within_limits(
+        object_store,
+        path,
+        MAX_CATALOG_DATA_BYTES,
+        MAX_CATALOG_ARRAY_BYTES,
+        None,
+    )
+    .await
+}
+
+// With `row_count`, a file whose footer reports another number of rows decodes to no batches
+pub(super) async fn read_parquet_within_limits(
+    object_store: Arc<dyn ObjectStore>,
+    path: &ObjectPath,
+    max_data_bytes: u64,
+    max_array_bytes: usize,
+    row_count: Option<usize>,
+) -> anyhow::Result<(Vec<RecordBatch>, Arc<Schema>)> {
     let object = get_bounded_object(
         object_store.as_ref(),
         path,
-        MAX_CATALOG_DATA_BYTES,
+        max_data_bytes,
         "Parquet object",
     )
     .await?;
@@ -175,8 +193,14 @@ pub async fn read_parquet_from_object_store(
     let builder =
         ParquetRecordBatchReaderBuilder::try_new(data).context("failed to parse Parquet object")?;
     let schema = builder.schema().clone();
+    let file_rows = builder.metadata().file_metadata().num_rows();
+
+    if row_count.is_some_and(|count| i64::try_from(count) != Ok(file_rows)) {
+        return Ok((Vec::new(), schema));
+    }
+
     let mut batches = Vec::new();
-    let mut remaining = MAX_CATALOG_ARRAY_BYTES;
+    let mut remaining = max_array_bytes;
     let reader = builder
         .build()
         .context("failed to open Parquet batch reader")?;

@@ -129,6 +129,100 @@ fn generic_record_batch_i32_values(batch: &arrow::record_batch::RecordBatch) -> 
         .to_vec()
 }
 
+fn named_record_batch(names: [&str; 2]) -> arrow::record_batch::RecordBatch {
+    use arrow::{
+        array::StringViewArray,
+        datatypes::{DataType as ArrowDataType, Field, Schema},
+        record_batch::RecordBatch,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts_init", timestamp_data_type(), false),
+        Field::new("name", ArrowDataType::Utf8View, false),
+    ]));
+
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(timestamp_array([10, 20]).unwrap()),
+            Arc::new(StringViewArray::from(names.to_vec())),
+        ],
+    )
+    .unwrap()
+}
+
+fn write_named_records(
+    catalog: &mut ParquetDataCatalog,
+    names: [&str; 2],
+    skip_disjoint_check: bool,
+) -> anyhow::Result<()> {
+    let params = Params::new(
+        [
+            ("identifier".to_string(), json!("AUD/USD.SIM")),
+            (
+                "skip_disjoint_check".to_string(),
+                json!(skip_disjoint_check),
+            ),
+        ]
+        .into(),
+    );
+    CatalogWriter::write_records(
+        catalog,
+        NautilusRecordType::AccountState,
+        &[named_record_batch(names)],
+        Some(params),
+    )
+}
+
+fn stored_record_names(catalog: &mut ParquetDataCatalog) -> Vec<String> {
+    use arrow::{array::StringArray, compute::cast, datatypes::DataType as ArrowDataType};
+
+    CatalogReader::query_record_batches(
+        catalog,
+        &CatalogRecordQuery::new(NautilusRecordType::AccountState)
+            .with_identifier(Some("AUD/USD.SIM".to_string())),
+    )
+    .unwrap()
+    .iter()
+    .flat_map(|batch| {
+        let names = cast(batch.column_by_name("name").unwrap(), &ArrowDataType::Utf8).unwrap();
+        let names = names.as_any().downcast_ref::<StringArray>().unwrap();
+        names
+            .iter()
+            .map(|name| name.unwrap().to_string())
+            .collect::<Vec<_>>()
+    })
+    .collect()
+}
+
+#[rstest]
+fn write_records_skips_if_file_holds_same_rows(#[values(false, true)] skip_disjoint_check: bool) {
+    let (_temp_dir, mut catalog) = create_temp_catalog();
+    write_named_records(&mut catalog, ["a", "b"], false).unwrap();
+
+    write_named_records(&mut catalog, ["a", "b"], skip_disjoint_check).unwrap();
+
+    assert_eq!(stored_record_names(&mut catalog), ["a", "b"]);
+}
+
+#[rstest]
+fn write_records_errors_if_file_exists_with_different_rows(
+    #[values(false, true)] skip_disjoint_check: bool,
+) {
+    let (_temp_dir, mut catalog) = create_temp_catalog();
+    write_named_records(&mut catalog, ["a", "b"], false).unwrap();
+
+    let result = write_named_records(&mut catalog, ["a", "c"], skip_disjoint_check);
+    let names = stored_record_names(&mut catalog);
+
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("the file exists with different rows"),
+        "{error}"
+    );
+    assert_eq!(names, ["a", "b"]);
+}
+
 /// Registers all test custom data types once so catalog decode can resolve them regardless of test order.
 #[rstest]
 fn write_records_trait_writes_parquet_record_batches() {
@@ -7463,6 +7557,120 @@ fn test_write_skips_if_file_exists() {
         .get_intervals(&NautilusDataType::Bar.into(), Some(&bar_type))
         .unwrap();
     assert_eq!(intervals, vec![(1, 2)]);
+}
+
+fn create_bar_with_close(ts_init: u64, close: &str) -> Bar {
+    Bar {
+        close: Price::from(close),
+        ..create_bar(ts_init)
+    }
+}
+
+#[rstest]
+fn test_write_skips_if_file_holds_same_rows_in_another_order() {
+    let (_temp_dir, mut catalog) = create_temp_catalog();
+    let first = create_bar_with_close(1, "1.00000");
+    let second = create_bar_with_close(1, "1.05000");
+    let stored = vec![first, second, create_bar(2)];
+    let path = catalog.write_to_parquet(&stored, None, None, None).unwrap();
+
+    let repeated = catalog
+        .write_to_parquet(&[second, first, create_bar(2)], None, None, None)
+        .unwrap();
+    let rows = catalog.query::<Bar>().execute();
+
+    assert_eq!(repeated, path);
+    assert_eq!(rows.unwrap(), stored);
+}
+
+#[rstest]
+#[case::changed_row(&["1.00000", "1.05000"], &["1.00000", "1.06000"], false)]
+#[case::changed_row_without_disjoint_check(&["1.00000", "1.05000"], &["1.00000", "1.06000"], true)]
+#[case::fewer_rows(&["1.00000", "1.05000", "1.05000"], &["1.00000", "1.05000"], false)]
+#[case::other_repeats(
+    &["1.00000", "1.05000", "1.05000"],
+    &["1.00000", "1.00000", "1.05000"],
+    false
+)]
+fn test_write_errors_if_file_exists_with_different_rows(
+    #[case] stored: &[&str],
+    #[case] written: &[&str],
+    #[case] skip_disjoint_check: bool,
+) {
+    let (_temp_dir, mut catalog) = create_temp_catalog();
+    let bars = |closes: &[&str]| {
+        closes
+            .iter()
+            .map(|close| create_bar_with_close(1, close))
+            .collect::<Vec<_>>()
+    };
+    catalog
+        .write_to_parquet(&bars(stored), None, None, None)
+        .unwrap();
+
+    let result = catalog.write_to_parquet(&bars(written), None, None, Some(skip_disjoint_check));
+    let rows = catalog.query::<Bar>().execute();
+
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("the file exists with different rows"),
+        "{error}"
+    );
+    assert_eq!(rows.unwrap(), bars(stored));
+}
+
+#[rstest]
+fn test_write_instruments_compares_the_existing_file() {
+    let (_temp_dir, catalog) = create_temp_catalog();
+    let stored = audusd_sim();
+    let mut changed = stored.clone();
+    changed.price_precision = 4;
+    changed.price_increment = Price::from("0.0001");
+    let paths = catalog
+        .write_instruments(vec![InstrumentAny::CurrencyPair(stored.clone())])
+        .unwrap();
+
+    let repeated = catalog
+        .write_instruments(vec![InstrumentAny::CurrencyPair(stored)])
+        .unwrap();
+    let result = catalog.write_instruments(vec![InstrumentAny::CurrencyPair(changed)]);
+
+    assert_eq!(repeated, paths);
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("the file exists with different rows"),
+        "{error}"
+    );
+}
+
+#[rstest]
+fn test_write_custom_data_skips_if_file_holds_equal_maps() {
+    ensure_test_custom_data_registered();
+    let (_temp_dir, catalog) = create_temp_catalog();
+    let data = || {
+        let prices = (0..16)
+            .map(|i| (format!("key-{i}"), Price::from("1.00000")))
+            .collect();
+        let item = RustTestHashMapCustomData {
+            name: "maps".to_string(),
+            prices,
+            ts_event: UnixNanos::from(1),
+            ts_init: UnixNanos::from(1),
+        };
+        vec![CustomData::new(
+            Arc::new(item),
+            DataType::new("RustTestHashMapCustomData", None, None),
+        )]
+    };
+    let path = catalog
+        .write_custom_data_batch(data(), None, None, None)
+        .unwrap();
+
+    let repeated = catalog
+        .write_custom_data_batch(data(), None, None, None)
+        .unwrap();
+
+    assert_eq!(repeated, path);
 }
 
 #[rstest]

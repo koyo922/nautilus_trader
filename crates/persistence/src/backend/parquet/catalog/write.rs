@@ -22,7 +22,10 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType as ArrowDataType, Schema};
+use arrow::{
+    compute::cast,
+    datatypes::{DataType as ArrowDataType, Schema},
+};
 use nautilus_serialization::arrow::catalog_identifier_from_metadata;
 
 use super::{
@@ -37,11 +40,11 @@ use super::{
 };
 use crate::{
     backend::parquet::{
-        intervals::check_new_intervals_disjoint,
-        io::{encode_parquet_batches, write_batches_to_object_store_create},
+        intervals::check_new_intervals_disjoint, io::write_batches_to_object_store_create,
         paths::catalog_filename,
     },
     common::metadata::record_batch_ts_init_range,
+    errors::CatalogOverlapError,
 };
 
 impl ParquetDataCatalog {
@@ -135,11 +138,13 @@ impl ParquetDataCatalog {
 
     /// Writes Arrow batches into catalog under a record type optional identifier.
     ///
-    /// Stores top-level `Utf8View` columns as `Utf8` to match typed record writes.
+    /// Stores top-level `Utf8View` columns as `Utf8` to match typed record writes. If the target
+    /// file already holds the same rows, returns without writing.
     ///
     /// # Errors
     ///
-    /// Returns an error if batches do not contain `ts_init` or cannot be persisted.
+    /// Returns an error if batches do not contain `ts_init` or cannot be persisted, if the target
+    /// file exists with different rows, or if the interval overlaps another file (unless skipped).
     pub fn write_record_batches(
         &mut self,
         record_type: &NautilusRecordType,
@@ -154,35 +159,17 @@ impl ParquetDataCatalog {
         let (start_ts, end_ts) = record_batch_ts_init_range(batches)?;
         let record_prefix = record_path_prefix(record_type);
         let directory = self.make_path(record_prefix.as_ref(), identifier)?;
-        self.recover_consolidation(&self.to_object_path(&directory)?)?;
-        let filename = timestamps_to_filename(UnixNanos::from(start_ts), UnixNanos::from(end_ts));
-        let path = PathBuf::from(directory.clone()).join(&filename);
-        let object_path = self.to_object_path(&path.to_string_lossy())?;
-        let skip_disjoint_check = params.get_bool(WRITE_SKIP_DISJOINT_CHECK).unwrap_or(false);
-
-        if !skip_disjoint_check {
-            let current_intervals = self.get_directory_intervals(&directory)?;
-            let mut intervals = current_intervals.clone();
-            intervals.push((start_ts, end_ts));
-            anyhow::ensure!(
-                are_intervals_disjoint(&intervals),
-                "Writing file {filename} interval ({start_ts}, {end_ts}) would create non-disjoint intervals. Existing intervals: {current_intervals:?}",
-            );
-        }
-
-        self.execute_async(|| async {
-            let buffer = encode_parquet_batches(
-                batches,
-                Some(Arc::new(stored_record_schema(batches[0].schema_ref()))),
-                &object_path,
-                Some(self.compression),
-                Some(self.max_row_group_size),
-                None,
-                None,
-            )?;
-            self.object_store.put(&object_path, buffer.into()).await?;
-            Ok(())
-        })
+        self.write_parquet_file_checked(
+            &directory,
+            UnixNanos::from(start_ts),
+            UnixNanos::from(end_ts),
+            &stored_record_batches(batches)?,
+            params.get_bool(WRITE_SKIP_DISJOINT_CHECK).unwrap_or(false),
+            "File",
+            None,
+            None,
+        )?;
+        Ok(())
     }
 
     /// Writes typed data to a Parquet file in the catalog.
@@ -204,7 +191,7 @@ impl ParquetDataCatalog {
     /// # Returns
     ///
     /// Returns the [`PathBuf`] of the created file, or an empty path if no data was provided.
-    /// If the target file already exists, returns the path without writing (skips write).
+    /// If the target file already holds the same rows, returns the path without writing.
     ///
     /// # Errors
     ///
@@ -212,6 +199,7 @@ impl ParquetDataCatalog {
     /// - Data serialization to Arrow record batches fails.
     /// - Object store write operations fail.
     /// - File path construction fails.
+    /// - The target file exists with different rows.
     /// - Writing would create non-disjoint timestamp intervals.
     ///
     /// # Panics
@@ -305,6 +293,7 @@ impl ParquetDataCatalog {
     /// - Data serialization to Arrow record batches fails.
     /// - Object store write operations fail.
     /// - File path construction fails.
+    /// - The target file exists with different rows.
     /// - Writing would create non-disjoint timestamp intervals (unless skipped).
     pub fn write_custom_data_batch<D>(
         &self,
@@ -456,6 +445,7 @@ impl ParquetDataCatalog {
     /// - Data serialization fails.
     /// - Object store write operations fail.
     /// - File path construction fails.
+    /// - A target file exists with different rows.
     ///
     /// # Examples
     ///
@@ -528,8 +518,9 @@ impl ParquetDataCatalog {
         Ok(paths)
     }
 
-    /// Writes `batches` to a timestamp-named parquet file in `directory`, skipping when the
-    /// target file already exists and validating interval disjointness unless `skip_disjoint_check`.
+    /// Writes `batches` to a timestamp-named parquet file in `directory`, validating interval
+    /// disjointness unless `skip_disjoint_check`. A file which already exists with these rows is
+    /// left as it is, and one with different rows is an overlap error.
     ///
     /// `file_label` and `data_description` parameterize the log messages so callers keep their
     /// site-specific wording (`data_description = None` suppresses the pre-write log).
@@ -551,12 +542,24 @@ impl ParquetDataCatalog {
         let path = PathBuf::from(directory).join(&filename);
         let object_path = self.to_object_path(&path.to_string_lossy())?;
 
+        // A replay identity names the file after the staged source of its rows
+        let keep_existing = || -> anyhow::Result<PathBuf> {
+            if replay_identity.is_some() || self.file_matches_rows(&object_path, batches)? {
+                log::info!(
+                    "{file_label} {} already exists, skipping write",
+                    path.display()
+                );
+                return Ok(path.clone());
+            }
+            Err(CatalogOverlapError(format!(
+                "Writing file {filename} with interval ({start_ts}, {end_ts}) would create \
+                 non-disjoint intervals: the file exists with different rows"
+            ))
+            .into())
+        };
+
         if self.file_exists(&path.to_string_lossy())? {
-            log::info!(
-                "{file_label} {} already exists, skipping write",
-                path.display()
-            );
-            return Ok(path);
+            return keep_existing();
         }
 
         if !skip_disjoint_check {
@@ -581,20 +584,9 @@ impl ParquetDataCatalog {
             );
         }
 
-        self.execute_async(|| async {
-            if replay_identity.is_none() {
-                return write_batches_to_object_store(
-                    batches,
-                    self.object_store.clone(),
-                    &object_path,
-                    Some(self.compression),
-                    Some(self.max_row_group_size),
-                    None,
-                )
-                .await;
-            }
-
-            let result = write_batches_to_object_store_create(
+        // Create-only, so that of two processes which write one interval, the second compares rows
+        let created = self.execute_async(|| async {
+            write_batches_to_object_store_create(
                 batches,
                 self.object_store.clone(),
                 &object_path,
@@ -602,19 +594,43 @@ impl ParquetDataCatalog {
                 Some(self.max_row_group_size),
                 None,
             )
-            .await;
+            .await
+        });
+        let Err(e) = created else {
+            return Ok(path);
+        };
 
-            match result {
-                Err(e)
-                    if matches!(
-                        e.downcast_ref::<object_store::Error>(),
-                        Some(object_store::Error::AlreadyExists { .. })
-                    ) =>
-                {
-                    Ok(())
-                }
-                result => result,
-            }
+        let create_error = e.downcast_ref::<object_store::Error>();
+
+        if matches!(
+            create_error,
+            Some(object_store::Error::AlreadyExists { .. })
+        ) {
+            return keep_existing();
+        }
+
+        // HTTP stores have no create-only write, and a local filesystem without hard links fails
+        // one with a platform error, so both keep the replacing write
+        let replace = replay_identity.is_none()
+            && (matches!(
+                create_error,
+                Some(object_store::Error::NotImplemented { .. })
+            ) || !self.is_remote_uri() && !self.file_exists(&path.to_string_lossy())?);
+
+        if !replace {
+            return Err(e);
+        }
+
+        self.execute_async(|| async {
+            write_batches_to_object_store(
+                batches,
+                self.object_store.clone(),
+                &object_path,
+                Some(self.compression),
+                Some(self.max_row_group_size),
+                None,
+            )
+            .await
         })?;
 
         Ok(path)
@@ -833,7 +849,26 @@ impl CustomDataWrite {
     }
 }
 
-// Parquet stores `Utf8View` and `Utf8` values the same way, so only the schema has to change
+// A stored file reads back `Utf8View` columns as `Utf8`, so rows must have that type to compare
+fn stored_record_batches(batches: &[RecordBatch]) -> anyhow::Result<Vec<RecordBatch>> {
+    let schema = Arc::new(stored_record_schema(batches[0].schema_ref()));
+
+    batches
+        .iter()
+        .map(|batch| {
+            let columns = batch
+                .columns()
+                .iter()
+                .map(|column| match column.data_type() {
+                    ArrowDataType::Utf8View => cast(column, &ArrowDataType::Utf8),
+                    _ => Ok(column.clone()),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(RecordBatch::try_new(schema.clone(), columns)?)
+        })
+        .collect()
+}
+
 fn stored_record_schema(schema: &Schema) -> Schema {
     let fields: Vec<_> = schema
         .fields()
@@ -855,6 +890,7 @@ mod tests {
         collections::HashMap,
         fmt::Display,
         fs::File,
+        path::PathBuf,
         sync::{
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -884,12 +920,19 @@ mod tests {
         ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
         Result as ObjectStoreResult, memory::InMemory, path::Path as ObjectPath,
     };
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder};
     use rstest::rstest;
     use tempfile::TempDir;
 
     use super::ParquetDataCatalog;
-    use crate::common::datafusion::DataBackendSession;
+    use crate::{
+        backend::parquet::{io::read_parquet_from_object_store, paths::catalog_filename},
+        common::{
+            datafusion::DataBackendSession,
+            storage::{CatalogReadError, MAX_CATALOG_DATA_BYTES, tests::RecordingStore},
+        },
+        errors::CatalogOverlapError,
+    };
 
     #[rstest]
     fn depth_write_shares_file_metadata_across_chunks(stub_depth10: OrderBookDepth) {
@@ -972,12 +1015,15 @@ mod tests {
         assert_eq!(decoded[2].order.price.precision, 2);
     }
 
-    #[derive(Debug)]
+    #[derive(Debug, Default)]
     struct CreateRaceStore {
         inner: InMemory,
         create_calls: AtomicUsize,
         already_exists: bool,
         fail_head: AtomicBool,
+        // The file that another process stores between the existence check and this write
+        winner: Option<Vec<u8>>,
+        create_unsupported: bool,
     }
 
     impl Display for CreateRaceStore {
@@ -994,8 +1040,19 @@ mod tests {
             payload: PutPayload,
             opts: PutOptions,
         ) -> ObjectStoreResult<PutResult> {
+            if let Some(winner) = &self.winner {
+                self.inner.put(location, winner.clone().into()).await?;
+            }
+
             if opts.mode == PutMode::Create {
                 self.create_calls.fetch_add(1, Ordering::Relaxed);
+
+                if self.create_unsupported {
+                    return Err(object_store::Error::NotImplemented {
+                        operation: "create-only `put_opts`".into(),
+                        implementer: self.to_string(),
+                    });
+                }
 
                 if !self.already_exists {
                     return Err(object_store::Error::Generic {
@@ -1120,6 +1177,7 @@ mod tests {
             create_calls: AtomicUsize::new(0),
             already_exists: true,
             fail_head: AtomicBool::new(false),
+            ..Default::default()
         });
 
         let catalog = ParquetDataCatalog {
@@ -1159,12 +1217,195 @@ mod tests {
     }
 
     #[rstest]
+    #[case::same_rows(1, true)]
+    #[case::other_rows(2, false)]
+    fn write_compares_the_file_that_another_process_stored_first(
+        #[case] winner_ts: i64,
+        #[case] accepted: bool,
+    ) {
+        let winner = ts_init_batch(winner_ts);
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, winner.schema(), None).unwrap();
+        writer.write(&winner).unwrap();
+        writer.close().unwrap();
+        let catalog = race_catalog(CreateRaceStore {
+            already_exists: true,
+            winner: Some(bytes),
+            ..Default::default()
+        });
+
+        let result = write_first_interval(&catalog, 1, None);
+        let stored = stored_ts_inits(&catalog);
+
+        match result {
+            Ok(_) => assert!(accepted),
+            Err(e) => {
+                assert!(!accepted, "{e:#}");
+                assert!(e.is::<CatalogOverlapError>(), "{e:#}");
+            }
+        }
+        assert_eq!(stored, [winner_ts]);
+    }
+
+    #[rstest]
+    #[case::http_store("https://host/catalog", true)]
+    #[case::local_filesystem_without_hard_links("/catalog", false)]
+    fn write_replaces_on_a_store_without_create_only_writes(
+        #[case] uri: &str,
+        #[case] create_unsupported: bool,
+    ) {
+        let mut catalog = race_catalog(CreateRaceStore {
+            create_unsupported,
+            ..Default::default()
+        });
+        catalog.original_uri = uri.to_string();
+
+        write_first_interval(&catalog, 1, None).unwrap();
+
+        assert_eq!(stored_ts_inits(&catalog), [1]);
+    }
+
+    #[rstest]
+    fn write_propagates_a_create_error_from_a_remote_store() {
+        let mut catalog = race_catalog(CreateRaceStore::default());
+        catalog.original_uri = "s3://bucket/catalog".to_string();
+
+        let error = write_first_interval(&catalog, 1, None).unwrap_err();
+        let files = catalog.list_parquet_files("quotes/TEST").unwrap();
+
+        assert!(
+            format!("{error:#}").contains("injected create failure"),
+            "unexpected error: {error:#}"
+        );
+        assert!(files.is_empty(), "{files:?}");
+    }
+
+    #[rstest]
+    #[case::same_rows(1, true)]
+    #[case::changed_row(2, false)]
+    fn write_compares_a_stored_file_above_the_read_limit(
+        #[case] ts_init: i64,
+        #[case] accepted: bool,
+    ) {
+        let filename = catalog_filename(UnixNanos::from(1), UnixNanos::from(1), None);
+        let path = ObjectPath::from(format!("quotes/TEST/{filename}"));
+        let object_store = Arc::new(RecordingStore::with_reported_size(
+            path.clone(),
+            MAX_CATALOG_DATA_BYTES + 1,
+        ));
+        let mut catalog = race_catalog(CreateRaceStore::default());
+        catalog.base_path = String::new();
+        catalog.object_store = object_store.clone();
+        write_first_interval(&catalog, 1, None).unwrap();
+
+        let result = write_first_interval(&catalog, ts_init, None);
+        let limited_read = catalog.execute_async(|| async {
+            read_parquet_from_object_store(object_store.clone(), &path).await
+        });
+
+        match result {
+            Ok(_) => assert!(accepted),
+            Err(e) => {
+                assert!(!accepted, "{e:#}");
+                assert!(e.is::<CatalogOverlapError>(), "{e:#}");
+            }
+        }
+        assert!(matches!(
+            limited_read.unwrap_err().downcast_ref(),
+            Some(CatalogReadError::Size { .. })
+        ));
+    }
+
+    #[rstest]
+    fn replay_write_keeps_the_existing_file() {
+        let directory = TempDir::new().unwrap();
+        let catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
+        let path = write_first_interval(&catalog, 1, Some("replay")).unwrap();
+        let stored = std::fs::read(directory.path().join(&path)).unwrap();
+
+        let repeated = write_first_interval(&catalog, 2, Some("replay")).unwrap();
+
+        assert_eq!(repeated, path);
+        assert_eq!(std::fs::read(directory.path().join(path)).unwrap(), stored);
+    }
+
+    fn race_catalog(object_store: CreateRaceStore) -> ParquetDataCatalog {
+        ParquetDataCatalog {
+            base_path: "catalog".to_string(),
+            original_uri: "memory://".to_string(),
+            object_store: Arc::new(object_store),
+            session: DataBackendSession::new(5_000),
+            batch_size: 5_000,
+            compression: parquet::basic::Compression::SNAPPY,
+            max_row_group_size: 5_000,
+        }
+    }
+
+    // Writes one row under the interval (1, 1), so that every call targets the same interval
+    fn write_first_interval(
+        catalog: &ParquetDataCatalog,
+        ts_init: i64,
+        replay_identity: Option<&str>,
+    ) -> anyhow::Result<PathBuf> {
+        catalog.write_parquet_file_checked(
+            "quotes/TEST",
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+            &[ts_init_batch(ts_init)],
+            false,
+            "File",
+            None,
+            replay_identity,
+        )
+    }
+
+    fn stored_ts_inits(catalog: &ParquetDataCatalog) -> Vec<i64> {
+        let filename = catalog_filename(UnixNanos::from(1), UnixNanos::from(1), None);
+        let path = catalog
+            .to_object_path(&format!("quotes/TEST/{filename}"))
+            .unwrap();
+        let (batches, _) = catalog
+            .execute_async(|| async {
+                read_parquet_from_object_store(catalog.object_store.clone(), &path).await
+            })
+            .unwrap();
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    fn ts_init_batch(ts_init: i64) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "ts_init",
+                DataType::Int64,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![ts_init]))],
+        )
+        .unwrap()
+    }
+
+    #[rstest]
     fn promotion_propagates_create_errors_other_than_already_exists() {
         let object_store = Arc::new(CreateRaceStore {
             inner: InMemory::new(),
             create_calls: AtomicUsize::new(0),
             already_exists: false,
             fail_head: AtomicBool::new(false),
+            ..Default::default()
         });
 
         let catalog = ParquetDataCatalog {
@@ -1222,6 +1463,7 @@ mod tests {
                 create_calls: AtomicUsize::new(0),
                 already_exists: true,
                 fail_head: AtomicBool::new(fail_head),
+                ..Default::default()
             }),
             session: DataBackendSession::new(5_000),
             batch_size: 5_000,
@@ -1247,6 +1489,7 @@ mod tests {
             create_calls: AtomicUsize::new(0),
             already_exists: true,
             fail_head: AtomicBool::new(true),
+            ..Default::default()
         });
 
         let catalog = ParquetDataCatalog {
@@ -1305,8 +1548,10 @@ mod tests {
         let object_store = Arc::new(CreateRaceStore {
             inner: InMemory::new(),
             create_calls: AtomicUsize::new(0),
-            already_exists: true,
+            already_exists: false,
             fail_head: AtomicBool::new(false),
+            create_unsupported: true,
+            ..Default::default()
         });
 
         let mut catalog = ParquetDataCatalog {

@@ -17,10 +17,10 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use arrow::{
-    array::{ArrayRef, StringArray},
-    compute::cast,
+    array::{Array, ArrayRef, StringArray},
+    compute::{cast, concat},
     datatypes::DataType as ArrowDataType,
     record_batch::RecordBatch,
     row::{RowConverter, SortField},
@@ -32,19 +32,22 @@ use nautilus_model::data::{
     OrderBookDepth, QuoteTick, TradeTick, close::InstrumentClose,
 };
 use nautilus_serialization::arrow::{
-    DecodeTypedFromRecordBatch, EncodeToRecordBatch, KEY_BAR_TYPE, KEY_INSTRUMENT_ID,
-    KEY_PRICE_PRECISION, KEY_SIZE_PRECISION, KEY_TYPE_NAME, is_json_string_field,
+    DecodeTypedFromRecordBatch, EncodeToRecordBatch, KEY_BAR_TYPE, KEY_IDENTIFIER,
+    KEY_INSTRUMENT_ID, KEY_PRICE_PRECISION, KEY_SIZE_PRECISION, KEY_TYPE_NAME,
+    is_json_string_field,
 };
+use object_store::path::Path as ObjectPath;
 
 use crate::{
     backend::parquet::{
         catalog::ParquetDataCatalog,
-        io::read_parquet_from_object_store,
+        io::read_parquet_within_limits,
         paths::{make_object_store_path, parse_filename_timestamps, timestamps_to_filename},
     },
     catalog::types::{
         HasCatalogDataType, data_type_from_data_path_prefix, parquet_data_path_prefix,
     },
+    common::storage::{MAX_CATALOG_ARRAY_BYTES, MAX_CATALOG_DATA_BYTES},
 };
 
 /// Kind of deletion operation to execute.
@@ -541,8 +544,64 @@ impl ParquetDataCatalog {
     ) -> anyhow::Result<bool> {
         let object_path = self.to_object_path_parsed(target)?;
 
+        match self.read_file_of_identity(&object_path, rows, None)? {
+            Some(existing) => batches_hold_rows(&existing, rows, false),
+            None => Ok(false),
+        }
+    }
+
+    // Returns whether the file holds `rows` and no others, in any order, as after a repeated write
+    pub(crate) fn file_matches_rows(
+        &self,
+        object_path: &ObjectPath,
+        rows: &[RecordBatch],
+    ) -> anyhow::Result<bool> {
+        let count =
+            |batches: &[RecordBatch]| -> usize { batches.iter().map(RecordBatch::num_rows).sum() };
+        let row_count = count(rows);
+        let Some(existing) = self.read_file_of_identity(object_path, rows, Some(row_count))? else {
+            return Ok(false);
+        };
+        // Only the identifier column may differ, since not every file stores it
+        let holds_columns = |from: &[RecordBatch], to: &[RecordBatch]| {
+            from.first().zip(to.first()).is_some_and(|(from, to)| {
+                from.schema().fields().iter().all(|field| {
+                    field.name() == KEY_IDENTIFIER
+                        || to.schema().field_with_name(field.name()).is_ok()
+                })
+            })
+        };
+
+        Ok(count(&existing) == row_count
+            && holds_columns(&existing, rows)
+            && holds_columns(rows, &existing)
+            && (columns_match_in_order(&existing, rows)
+                || batches_hold_rows(&existing, rows, true)?))
+    }
+
+    // Reads the rows of the file, or `None` when its identity metadata differs from that of `rows`.
+    // A `row_count` says that the caller holds that many rows in memory, so a file with that many
+    // is read without the size limits, and any other file yields no rows.
+    fn read_file_of_identity(
+        &self,
+        object_path: &ObjectPath,
+        rows: &[RecordBatch],
+        row_count: Option<usize>,
+    ) -> anyhow::Result<Option<Vec<RecordBatch>>> {
+        let (max_data_bytes, max_array_bytes) = if row_count.is_some() {
+            (u64::MAX, usize::MAX)
+        } else {
+            (MAX_CATALOG_DATA_BYTES, MAX_CATALOG_ARRAY_BYTES)
+        };
         let (existing, schema) = self.execute_async(|| async {
-            read_parquet_from_object_store(self.object_store.clone(), &object_path).await
+            read_parquet_within_limits(
+                self.object_store.clone(),
+                object_path,
+                max_data_bytes,
+                max_array_bytes,
+                row_count,
+            )
+            .await
         })?;
 
         for batch in rows {
@@ -554,12 +613,12 @@ impl ParquetDataCatalog {
                 KEY_TYPE_NAME,
             ] {
                 if schema.metadata().get(key) != batch.schema().metadata().get(key) {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
         }
 
-        batches_hold_rows(&existing, rows)
+        Ok(Some(existing))
     }
 
     fn files_for_delete(
@@ -743,11 +802,43 @@ fn split_target(operation: &DeleteOperation) -> SplitTarget {
     (target, operation.file_start_ns, operation.file_end_ns)
 }
 
+// Returns whether the columns both sides share by name hold equal values in the same order, which
+// spares the memory of the row comparison. A column that cannot be joined counts as unequal.
+fn columns_match_in_order(existing: &[RecordBatch], rows: &[RecordBatch]) -> bool {
+    let join = |batches: &[RecordBatch], name: &str| {
+        let columns = batches
+            .iter()
+            .map(|batch| batch.column_by_name(name).map(AsRef::as_ref))
+            .collect::<Option<Vec<&dyn Array>>>()?;
+        concat(&columns).ok()
+    };
+
+    rows.first()
+        .zip(existing.first())
+        .is_some_and(|(first, stored)| {
+            first
+                .schema()
+                .fields()
+                .iter()
+                .filter(|field| stored.column_by_name(field.name()).is_some())
+                .all(|field| {
+                    join(existing, field.name())
+                        .zip(join(rows, field.name()))
+                        .is_some_and(|(stored, new)| stored.to_data() == new.to_data())
+                })
+        })
+}
+
 // Returns whether every row of `rows` occurs in `existing`, comparing the columns both share by
 // name, so a column only one side carries, such as a stored identifier column, is ignored.
 // JSON columns compare by value, since an equal map can serialize its keys in any order: custom
 // JSON-backed fields and the plain UTF-8 `data_type` column that holds custom data metadata.
-fn batches_hold_rows(existing: &[RecordBatch], rows: &[RecordBatch]) -> anyhow::Result<bool> {
+// With `count_repeats`, a row must also occur in `existing` as often as it does in `rows`.
+fn batches_hold_rows(
+    existing: &[RecordBatch],
+    rows: &[RecordBatch],
+    count_repeats: bool,
+) -> anyhow::Result<bool> {
     let Some(first) = rows.first() else {
         return Ok(true);
     };
@@ -798,18 +889,19 @@ fn batches_hold_rows(existing: &[RecordBatch], rows: &[RecordBatch]) -> anyhow::
             .collect::<anyhow::Result<Vec<_>>>()
     };
 
-    let mut existing_rows = AHashSet::new();
+    let mut existing_rows = AHashMap::<Vec<u8>, usize>::new();
 
     for batch in existing {
         for row in &converter.convert_columns(&columns(batch)?)? {
-            existing_rows.insert(row.as_ref().to_vec());
+            *existing_rows.entry(row.as_ref().to_vec()).or_default() += 1;
         }
     }
 
     for batch in rows {
         for row in &converter.convert_columns(&columns(batch)?)? {
-            if !existing_rows.contains(row.as_ref()) {
-                return Ok(false);
+            match existing_rows.get_mut(row.as_ref()) {
+                Some(count) if *count > 0 => *count -= usize::from(count_repeats),
+                _ => return Ok(false),
             }
         }
     }
