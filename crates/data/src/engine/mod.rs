@@ -615,6 +615,12 @@ impl DataEngine {
 
         self.clear_option_chain_managers();
 
+        let spread_ids: Vec<InstrumentId> = self.spread_quote_states.keys().copied().collect();
+        for spread_id in spread_ids {
+            self.stop_spread_quote_aggregation(spread_id);
+        }
+        self.clear_book_state();
+
         // Continuous-future source handlers live outside bar_aggregator_handlers,
         // so release them before dropping the aggregators
         let mut cf_sources = Vec::new();
