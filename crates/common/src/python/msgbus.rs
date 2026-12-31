@@ -360,6 +360,8 @@ fn make_handler(py: Python<'_>, callable: Py<PyAny>) -> PyResult<ShareableMessag
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
 #[pyclass(module = "nautilus_trader.common", name = "MessageBus", unsendable)]
 pub struct PyMessageBus {
+    // Weak, so that a bus which a later one replaced is still released
+    msgbus: Weak<RefCell<MessageBus>>,
     trader_id: TraderId,
     instance_id: UUID4,
     name: String,
@@ -411,7 +413,7 @@ impl PyMessageBus {
         let has_backing = backing.is_some();
 
         let msgbus = MessageBus::new(trader_id, instance_id, bus_name, None);
-        msgbus.register_message_bus();
+        let msgbus = Rc::downgrade(&msgbus.register_message_bus());
 
         let types_filter = if let Some(ref cfg) = config {
             let tf = cfg.getattr(py, "types_filter")?;
@@ -430,6 +432,7 @@ impl PyMessageBus {
         };
 
         Ok(Self {
+            msgbus,
             trader_id,
             instance_id,
             name: name.unwrap_or_else(|| "MessageBus".to_owned()),
@@ -719,7 +722,9 @@ impl PyMessageBus {
     fn py_dispose(&mut self, py: Python<'_>) -> PyResult<()> {
         log::debug!("Closing message bus");
 
-        get_message_bus().borrow_mut().dispose();
+        if let Some(msgbus) = self.msgbus.upgrade() {
+            msgbus.borrow_mut().dispose();
+        }
 
         self.correlation_index.clear();
         self.listeners.clear();
@@ -1041,6 +1046,41 @@ mod tests {
         msgbus::set_message_bus,
         python::{actor::PyDataActor, wrappers::release_python_wrapper},
     };
+
+    #[rstest]
+    #[case::next_bus(1)]
+    #[case::bus_after_next(2)]
+    fn test_dispose_leaves_a_later_bus_registered(#[case] later_buses: usize) {
+        Python::initialize();
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            locals
+                .set_item("MessageBus", py.get_type::<PyMessageBus>())
+                .unwrap();
+            locals
+                .set_item("trader_id", TraderId::from("TRADER-001"))
+                .unwrap();
+            locals.set_item("later_buses", later_buses).unwrap();
+            py.run(
+                c_str!(
+                    r#"
+first = MessageBus(trader_id)
+for _ in range(later_buses):
+    bus = MessageBus(trader_id)
+received = []
+bus.subscribe("topic", received.append)
+first.dispose()
+bus.publish("topic", b"data")
+assert received == [b"data"]
+"#
+                ),
+                Some(&locals),
+                None,
+            )
+            .unwrap();
+            get_message_bus().borrow_mut().dispose();
+        });
+    }
 
     #[rstest]
     fn test_publish_checks_facade_borrow_before_delivery() {
