@@ -371,7 +371,7 @@ async fn recover_order_fills(
         for fill in collect_fills(
             http,
             &query,
-            Some(context.ts_init()),
+            Some(timestamp(&order.created_time)?),
             get_atomic_clock_realtime().get_time_ns(),
             cutoff,
             RECOVERY_MAX_PAGES,
