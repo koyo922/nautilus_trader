@@ -19,6 +19,7 @@ use std::{
     collections::HashMap,
     future::pending,
     net::SocketAddr,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -35,6 +36,7 @@ use axum::{
 };
 use jiff::{SignedDuration, Timestamp, tz::Offset};
 use nautilus_common::{live::get_runtime, testing::wait_until_async};
+use nautilus_core::UnixNanos;
 use nautilus_dydx::{
     common::{
         consts::DYDX_VENUE,
@@ -46,6 +48,7 @@ use nautilus_dydx::{
     },
 };
 use nautilus_model::{
+    data::BarType,
     identifiers::{InstrumentId, Symbol},
     instruments::Instrument,
 };
@@ -2487,6 +2490,90 @@ async fn handle_saturating_trades(
 
     let (page, _oldest) = gen_full_page(start_height, limit);
     Json(json!({"trades": page}))
+}
+
+fn load_fixture(filename: &str) -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test_data")
+        .join(filename);
+    let json: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    json.get("result").cloned().unwrap_or(json)
+}
+
+#[rstest]
+#[case::open_time(false)]
+#[case::close_time(true)]
+#[tokio::test]
+async fn test_history_rows_carry_their_own_time(#[case] timestamp_on_close: bool) {
+    let router = Router::new()
+        .route(
+            "/v4/candles/perpetualMarkets/{ticker}",
+            get(|| async { Json(load_fixture("http_get_candles.json")) }),
+        )
+        .route(
+            "/v4/trades/perpetualMarket/{ticker}",
+            get(|| async {
+                Json(json!({"trades": [
+                    make_trade("t-2", 110, "2025-12-08T16:11:30.590Z", "1.0", "0.1"),
+                    make_trade("t-1", 109, "2025-12-08T16:11:29.425Z", "1.0", "0.1"),
+                ]}))
+            }),
+        )
+        .route(
+            "/v4/historicalFunding/{ticker}",
+            get(|| async { Json(load_fixture("http_get_historical_funding.json")) }),
+        )
+        .route("/v4/perpetualMarkets", get(mock_markets_pagination));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    wait_for_server(addr, "/v4/perpetualMarkets").await;
+
+    let base_url = format!("http://{addr}");
+    let client = DydxHttpClient::new(Some(base_url), 30, None, DydxNetwork::Mainnet, None).unwrap();
+    let instruments = client.request_instruments(None).await.unwrap();
+    client.cache_instruments(instruments);
+    let instrument_id = InstrumentId::new(Symbol::new("BTC-USD-PERP"), *DYDX_VENUE);
+
+    // Rows carry their own time, so a past `end` keeps them in the response window
+    let end = "2025-12-08T16:12:00.000Z".parse::<Timestamp>().unwrap();
+    let bars = client
+        .request_bars(
+            BarType::from("BTC-USD-PERP.DYDX-1-MINUTE-LAST-EXTERNAL"),
+            None,
+            Some(end),
+            None,
+            timestamp_on_close,
+        )
+        .await
+        .unwrap();
+    let trades = client
+        .request_trade_ticks(instrument_id, None, Some(end), None)
+        .await
+        .unwrap();
+    let rates = client
+        .request_funding_rates(instrument_id, None, Some(end), None)
+        .await
+        .unwrap();
+
+    // Opens at 16:09, 16:10, and 16:11
+    let offset = if timestamp_on_close { 60 } else { 0 };
+    let bar_times: Vec<_> = bars.iter().map(|b| (b.ts_event, b.ts_init)).collect();
+    assert_eq!(
+        bar_times,
+        [1_765_210_140, 1_765_210_200, 1_765_210_260].map(|open: u64| {
+            (
+                UnixNanos::from((open + offset) * 1_000_000_000),
+                UnixNanos::from((open + 60) * 1_000_000_000),
+            )
+        })
+    );
+    assert_eq!(trades.len(), 2);
+    assert!(trades.iter().all(|t| t.ts_init == t.ts_event));
+    assert_eq!(rates.len(), 3);
+    assert!(rates.iter().all(|r| r.ts_init == r.ts_event));
 }
 
 #[rstest]

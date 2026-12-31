@@ -37,7 +37,9 @@ use nautilus_core::{
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{Bar, BookOrder, FundingRateUpdate, IndexPriceUpdate, TradeTick},
+    data::{
+        Bar, BookOrder, FundingRateUpdate, IndexPriceUpdate, TradeTick, bar::get_bar_interval_ns,
+    },
     enums::{BookType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::AccountState,
     fees::MakerTakerFeeRates,
@@ -1733,12 +1735,14 @@ impl AxHttpClient {
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
 
-        let ts_init = self.generate_ts_init();
         let mut ticks = Vec::with_capacity(resp.trades.len());
 
         for trade in &resp.trades {
-            match parse_trade_tick(trade, &instrument, ts_init) {
-                Ok(tick) => {
+            match parse_trade_tick(trade, &instrument, UnixNanos::default()) {
+                Ok(mut tick) => {
+                    // The data engine trims responses on `ts_init`
+                    tick.ts_init = tick.ts_event;
+
                     if start.is_some_and(|s| tick.ts_event < s) {
                         continue;
                     }
@@ -1753,6 +1757,8 @@ impl AxHttpClient {
                 }
             }
         }
+
+        ticks.sort_by_key(|tick| tick.ts_event);
 
         Ok(ticks)
     }
@@ -1790,17 +1796,22 @@ impl AxHttpClient {
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
 
-        let ts_init = self.generate_ts_init();
         let mut bars = Vec::with_capacity(resp.candles.len());
 
         for candle in &resp.candles {
-            match parse_bar(candle, &instrument, ts_init) {
-                Ok(bar) => bars.push(bar),
+            match parse_bar(candle, &instrument, UnixNanos::default()) {
+                Ok(mut bar) => {
+                    // The data engine trims responses on `ts_init`
+                    bar.ts_init = bar.ts_event + get_bar_interval_ns(&bar.bar_type);
+                    bars.push(bar);
+                }
                 Err(e) => {
                     log::warn!("Failed to parse bar for {symbol}: {e}");
                 }
             }
         }
+
+        bars.sort_by_key(|bar| bar.ts_event);
 
         Ok(bars)
     }
@@ -1992,12 +2003,16 @@ impl AxHttpClient {
             .into());
         }
 
-        let ts_init = self.generate_ts_init();
-        let updates = funding_rates
+        let mut updates = funding_rates
             .iter()
-            .map(|r| parse_funding_rate(r, instrument_id, ts_init))
+            .map(|r| parse_funding_rate(r, instrument_id, UnixNanos::default()))
             .collect::<anyhow::Result<Vec<_>>>()
             .map_err(|e| AxHttpError::from(e.to_string()))?;
+
+        // The data engine trims responses on `ts_init`
+        for update in &mut updates {
+            update.ts_init = update.ts_event;
+        }
 
         Ok(updates)
     }

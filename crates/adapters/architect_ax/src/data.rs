@@ -513,7 +513,11 @@ impl AxDataClient {
                         .request_funding_rates(instrument_id, Some(start), Some(now))
                         .await
                         .map_err(|e| anyhow::anyhow!(e))?;
-                    Ok(funding_rates.first().copied())
+                    Ok(funding_rates.first().copied().map(|mut update| {
+                        // A polled update is live data, stamped when it arrives
+                        update.ts_init = clock.get_time_ns();
+                        update
+                    }))
                 }
             },
         )
@@ -1239,11 +1243,14 @@ impl DataClient for AxDataClient {
 
         self.spawn_task(async move {
             match http.request_funding_rates(instrument_id, start, end).await {
-                Ok(funding_rates) => {
+                Ok(mut funding_rates) => {
                     if cancel.is_cancelled() {
                         return;
                     }
                     log::debug!("Fetched {} funding rates for {symbol}", funding_rates.len());
+
+                    // AX returns newest first; a response is in ascending order
+                    funding_rates.sort_by_key(|update| update.ts_event);
 
                     let ts_init = clock.get_time_ns();
                     let response = DataResponse::FundingRates(FundingRatesResponse::new(

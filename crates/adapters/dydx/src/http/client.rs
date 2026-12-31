@@ -68,6 +68,7 @@ use nautilus_core::{
 use nautilus_model::{
     data::{
         Bar, BarType, BookOrder, FundingRateUpdate, OrderBookDelta, OrderBookDeltas, TradeTick,
+        bar::get_bar_interval_ns,
     },
     enums::{
         AggregationSource, BarAggregation, BookAction, OrderSide as NautilusOrderSide, PriceType,
@@ -1089,7 +1090,6 @@ impl DydxHttpClient {
         let ticker = extract_raw_symbol(instrument_id.symbol.as_str());
         let price_precision = instrument.price_precision();
         let size_precision = instrument.size_precision();
-        let ts_init = self.generate_ts_init();
 
         let mut all_bars: Vec<Bar> = Vec::new();
 
@@ -1139,7 +1139,7 @@ impl DydxHttpClient {
                             price_precision,
                             size_precision,
                             timestamp_on_close,
-                            ts_init,
+                            UnixNanos::default(),
                         ) {
                             Ok(bar) => all_bars.push(bar),
                             Err(e) => log::warn!("Failed to parse candle for {instrument_id}: {e}"),
@@ -1168,13 +1168,27 @@ impl DydxHttpClient {
                         price_precision,
                         size_precision,
                         timestamp_on_close,
-                        ts_init,
+                        UnixNanos::default(),
                     ) {
                         Ok(bar) => all_bars.push(bar),
                         Err(e) => log::warn!("Failed to parse candle for {instrument_id}: {e}"),
                     }
                 }
             }
+        }
+
+        // The data engine trims responses on `ts_init`, so each bar carries its close time
+        let interval_ns = get_bar_interval_ns(&bar_type);
+
+        // Candles arrive newest first
+        all_bars.sort_by_key(|bar| bar.ts_event);
+
+        for bar in &mut all_bars {
+            bar.ts_init = if timestamp_on_close {
+                bar.ts_event
+            } else {
+                bar.ts_event + interval_ns
+            };
         }
 
         // Filter incomplete bars (ts_event >= current time)
@@ -1222,7 +1236,6 @@ impl DydxHttpClient {
         let ticker = extract_raw_symbol(instrument_id.symbol.as_str());
         let price_precision = instrument.price_precision();
         let size_precision = instrument.size_precision();
-        let ts_init = self.generate_ts_init();
 
         // We always start pagination from the chain head (cursor = None). An earlier
         // version used `DEFAULT_BLOCK_TIME_SECS` with `get_height()` to skip directly
@@ -1275,13 +1288,16 @@ impl DydxHttpClient {
                     continue;
                 }
 
-                all_trades.push(super::parse::parse_trade_tick(
+                let mut tick = super::parse::parse_trade_tick(
                     trade,
                     instrument_id,
                     price_precision,
                     size_precision,
-                    ts_init,
-                )?);
+                    UnixNanos::default(),
+                )?;
+                // The data engine trims responses on `ts_init`
+                tick.ts_init = tick.ts_event;
+                all_trades.push(tick);
                 new_trades_this_page += 1;
             }
 
@@ -1347,7 +1363,6 @@ impl DydxHttpClient {
         limit: Option<u32>,
     ) -> anyhow::Result<Vec<FundingRateUpdate>> {
         let ticker = extract_raw_symbol(instrument_id.symbol.as_str());
-        let ts_init = self.generate_ts_init();
 
         let response = self
             .inner
@@ -1373,7 +1388,8 @@ impl DydxHttpClient {
                 Some(60),
                 None,
                 ts_event,
-                ts_init,
+                // The data engine trims responses on `ts_init`
+                ts_event,
             ));
         }
 

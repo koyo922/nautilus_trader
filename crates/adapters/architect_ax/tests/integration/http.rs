@@ -1216,6 +1216,70 @@ async fn test_domain_http_request_funding_rates_reads_all_cursor_pages() {
         .unwrap();
 
     assert_eq!(updates.len(), 101);
+    assert!(updates.iter().all(|u| u.ts_init == u.ts_event));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_domain_http_history_rows_carry_their_own_time() {
+    // Serve both newest first: the response must be in ascending order
+    let router = create_router()
+        .route(
+            "/trades",
+            get(|| async {
+                let mut payload = load_test_data("http_get_trades.json");
+                payload["trades"].as_array_mut().unwrap().reverse();
+                Json(payload)
+            }),
+        )
+        .route(
+            "/candles",
+            get(|| async {
+                let mut payload = load_test_data("http_get_candles.json");
+                payload["candles"].as_array_mut().unwrap().reverse();
+                Json(payload)
+            }),
+        );
+    let addr = start_server(router).await;
+    wait_for_server(addr, "/instruments").await;
+    let base_url = format!("http://{addr}");
+    let client = AxHttpClient::new(Some(base_url), None, 60, 3, 1000, 10_000, None).unwrap();
+    client.set_session_token("test_session_token".into());
+    client.cache_instruments(&client.request_instruments().await.unwrap());
+    let symbol = Ustr::from("EURUSD-PERP");
+
+    // Rows carry their own time, so a past `end` keeps them in the response window
+    let end = UnixNanos::from(1_705_312_920_000_000_000);
+    let trades = client
+        .request_trades(symbol, None, None, Some(end))
+        .await
+        .unwrap();
+    let bars = client
+        .request_bars(
+            symbol,
+            None,
+            Some(end.to_datetime_utc()),
+            AxCandleWidth::Minutes1,
+        )
+        .await
+        .unwrap();
+
+    let trade_times: Vec<_> = trades.iter().map(|t| (t.ts_event, t.ts_init)).collect();
+    let bar_times: Vec<_> = bars.iter().map(|b| (b.ts_event, b.ts_init)).collect();
+    assert_eq!(
+        trade_times,
+        [1_704_067_200_500_000_000, 1_704_067_201_250_000_000]
+            .map(|ts: u64| (UnixNanos::from(ts), UnixNanos::from(ts)))
+    );
+    assert_eq!(
+        bar_times,
+        [1_705_312_800, 1_705_312_860].map(|open: u64| {
+            (
+                UnixNanos::from(open * 1_000_000_000),
+                UnixNanos::from((open + 60) * 1_000_000_000),
+            )
+        })
+    );
 }
 
 #[rstest]

@@ -2544,7 +2544,6 @@ async fn test_request_trades_preserves_unknown_aggressor(#[case] direction: &str
     replace_data_event_sender(tx);
     let mut client = connect_with_eth_currency(rest_addr, ws_addr).await;
     let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
-    let before = get_atomic_clock_realtime().get_time_ns();
 
     client
         .request_trades(request_trades(instrument_id, None))
@@ -2554,7 +2553,6 @@ async fn test_request_trades_preserves_unknown_aggressor(#[case] direction: &str
         panic!("expected trades response");
     };
 
-    let after = get_atomic_clock_realtime().get_time_ns();
     client.disconnect().await.unwrap();
 
     assert_eq!(trades.data.len(), 1);
@@ -2565,7 +2563,7 @@ async fn test_request_trades_preserves_unknown_aggressor(#[case] direction: &str
     assert_eq!(tick.aggressor_side, AggressorSide::NoAggressor);
     assert_eq!(tick.trade_id, TradeId::from("trade-1"));
     assert_eq!(tick.ts_event, UnixNanos::from(1_700_000_000_000_000_000));
-    assert!((before..=after).contains(&tick.ts_init));
+    assert_eq!(tick.ts_init, tick.ts_event);
 }
 
 #[rstest]
@@ -2611,7 +2609,7 @@ async fn test_request_trades_testnet() {
             assert_eq!(tick.instrument_id, instrument_id);
             assert_eq!(tick.price.precision, instrument.price_precision());
             assert_eq!(tick.size.precision, instrument.size_precision());
-            assert!((before..=response.ts_init).contains(&tick.ts_init));
+            assert_eq!(tick.ts_init, tick.ts_event);
             assert!(ids.insert(tick.trade_id));
         }
 
@@ -2806,7 +2804,7 @@ async fn test_request_trades_rejects_foreign_instrument_and_recovers(#[case] mix
         assert_eq!(tick.size.precision, 3);
         assert_eq!(tick.aggressor_side, side);
         assert_eq!(tick.ts_event, UnixNanos::from(timestamp));
-        assert!((before..=response.ts_init).contains(&tick.ts_init));
+        assert_eq!(tick.ts_init, tick.ts_event);
     }
 }
 
@@ -2973,7 +2971,7 @@ async fn test_request_trades_filters_original_time_bounds(
             event.ts_event,
             UnixNanos::from((base_ns + offset * 1_000_000) as u64)
         );
-        assert!((before..=response.ts_init).contains(&event.ts_init));
+        assert_eq!(event.ts_init, event.ts_event);
     }
 
     let expected_pages = if limit.is_some() { 2 } else { 3 };
@@ -3008,6 +3006,11 @@ async fn test_request_trades_filters_original_time_bounds(
         next_response.data[0].ts_event,
         UnixNanos::from((base_ns + 4_000_000) as u64)
     );
+
+    // Rows carry their own time, so the data engine's trim keeps them
+    let mut trimmed = DataResponse::Trades(response);
+    trimmed.trim_to_bounds();
+    assert_eq!(trimmed.record_count(), Some(expected_offsets.len()));
 }
 
 #[rstest]
@@ -3404,14 +3407,12 @@ async fn test_required_candle_decimals_reject_and_recover(
     *rest_state.candles_response.lock().await = valid;
     let request = request_bars(bar_type, None);
     let request_id = request.request_id;
-    let before = get_atomic_clock_realtime().get_time_ns();
     client.request_bars(request).unwrap();
 
     let DataResponse::Bars(response) = recv_response(&mut rx).await else {
         panic!("expected recovered bars");
     };
 
-    let after = get_atomic_clock_realtime().get_time_ns();
     client.disconnect().await.unwrap();
 
     assert_eq!(response.correlation_id, request_id);
@@ -3436,7 +3437,7 @@ async fn test_required_candle_decimals_reject_and_recover(
     );
     assert_eq!(bar.volume.precision, 3);
     assert_eq!(bar.ts_event, UnixNanos::from(1_700_000_900_000_000_000));
-    assert!((before..=after).contains(&bar.ts_init));
+    assert_eq!(bar.ts_init, bar.ts_event);
     assert!(rx.try_recv().is_err());
 }
 
@@ -3474,14 +3475,12 @@ async fn test_required_funding_decimal_rejects_and_recovers(
     *rest_state.funding_rate_history_response.lock().await = valid;
     let request = request_funding_rates(id, None);
     let request_id = request.request_id;
-    let before = get_atomic_clock_realtime().get_time_ns();
     client.request_funding_rates(request).unwrap();
 
     let DataResponse::FundingRates(response) = recv_response(&mut rx).await else {
         panic!("expected recovered funding rates");
     };
 
-    let after = get_atomic_clock_realtime().get_time_ns();
     client.disconnect().await.unwrap();
 
     assert_eq!(response.correlation_id, request_id);
@@ -3494,7 +3493,7 @@ async fn test_required_funding_decimal_rejects_and_recovers(
     assert_eq!(rate.interval, None);
     assert_eq!(rate.next_funding_ns, None);
     assert_eq!(rate.ts_event, UnixNanos::from(1_700_000_000_000_000_000));
-    assert!((before..=after).contains(&rate.ts_init));
+    assert_eq!(rate.ts_init, rate.ts_event);
     assert!(rx.try_recv().is_err());
 }
 
@@ -3642,7 +3641,7 @@ async fn test_request_funding_rates_filters_original_time_bounds(
             event.ts_event,
             UnixNanos::from((base_ns + offset * 1_000_000) as u64)
         );
-        assert!((before..=response.ts_init).contains(&event.ts_init));
+        assert_eq!(event.ts_init, event.ts_event);
     }
 
     assert_eq!(calls.len(), 1);
@@ -3665,6 +3664,11 @@ async fn test_request_funding_rates_filters_original_time_bounds(
         next_response.data[0].ts_event,
         UnixNanos::from((base_ns + 4_000_000) as u64)
     );
+
+    // Rows carry their own time, so the data engine's trim keeps them
+    let mut trimmed = DataResponse::FundingRates(response);
+    trimmed.trim_to_bounds();
+    assert_eq!(trimmed.record_count(), Some(expected_offsets.len()));
 }
 
 #[rstest]
@@ -3972,17 +3976,20 @@ async fn test_request_bars_honors_limit() {
     let client = connect_with_eth_currency(rest_addr, ws_addr).await;
     let bar_type = BarType::from("ETH-PERP.DERIVE-15-MINUTE-LAST-EXTERNAL");
 
+    let end = datetime_from_secs(1_700_002_700);
     client
-        .request_bars(request_bars(bar_type, Some(2)))
+        .request_bars(request_bars_window(bar_type, None, Some(end), Some(2)))
         .unwrap();
 
-    let response = recv_response(&mut rx).await;
+    let mut response = recv_response(&mut rx).await;
+    response.trim_to_bounds();
 
     let DataResponse::Bars(bars) = response else {
         panic!("expected bars response");
     };
 
     assert_eq!(bars.data.len(), 2);
+    assert!(bars.data.iter().all(|bar| bar.ts_init == bar.ts_event));
 }
 
 #[rstest]

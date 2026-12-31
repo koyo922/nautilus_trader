@@ -1586,16 +1586,17 @@ impl DataClient for DeriveDataClient {
                         }
                     };
 
-                let ts_init = clock.get_time_ns();
-
                 for trade in &result.trades {
                     match parse_trade_tick_from_rest(
                         trade,
                         price_precision,
                         size_precision,
-                        ts_init,
+                        UnixNanos::default(),
                     ) {
-                        Ok(tick) => {
+                        Ok(mut tick) => {
+                            // The data engine trims responses on `ts_init`
+                            tick.ts_init = tick.ts_event;
+
                             let within_start =
                                 start_nanos.is_none_or(|nanos| tick.ts_event >= nanos);
                             let within_end = end_nanos.is_none_or(|nanos| tick.ts_event <= nanos);
@@ -1689,11 +1690,18 @@ impl DataClient for DeriveDataClient {
                 }
             };
 
-            let ts_init = clock.get_time_ns();
             let mut updates = Vec::with_capacity(result.funding_rate_history.len());
             for record in &result.funding_rate_history {
-                match parse_funding_rate_history_record(record, instrument_id, None, ts_init) {
-                    Ok(update) => {
+                match parse_funding_rate_history_record(
+                    record,
+                    instrument_id,
+                    None,
+                    UnixNanos::default(),
+                ) {
+                    Ok(mut update) => {
+                        // The data engine trims responses on `ts_init`
+                        update.ts_init = update.ts_event;
+
                         let within_start = start_nanos.is_none_or(|nanos| update.ts_event >= nanos);
                         let within_end = end_nanos.is_none_or(|nanos| update.ts_event <= nanos);
                         if within_start && within_end {
@@ -1790,7 +1798,6 @@ impl DataClient for DeriveDataClient {
 
         let fetch = CandleFetchRequest {
             http_client,
-            clock,
             venue_symbol,
             bar_type,
             price_precision,
@@ -2719,7 +2726,6 @@ fn retain_channel_for_reconnect(
 
 struct CandleFetchRequest {
     http_client: DeriveHttpClient,
-    clock: &'static AtomicTime,
     venue_symbol: String,
     bar_type: BarType,
     price_precision: u8,
@@ -2812,7 +2818,6 @@ impl CandleFetchRequest {
         records: &[DerivePublicCandle],
         seen_timestamps: &mut AHashSet<i64>,
     ) -> Vec<Bar> {
-        let ts_init = self.clock.get_time_ns();
         let mut page_bars = Vec::with_capacity(records.len());
 
         for record in records {
@@ -2826,9 +2831,13 @@ impl CandleFetchRequest {
                 self.bar_type,
                 self.price_precision,
                 self.size_precision,
-                ts_init,
+                UnixNanos::default(),
             ) {
-                Ok(bar) => bar,
+                // The data engine trims responses on `ts_init`, and `ts_event` is the close
+                Ok(mut bar) => {
+                    bar.ts_init = bar.ts_event;
+                    bar
+                }
                 Err(e) => {
                     log::warn!(
                         "Failed to parse Derive candle for {} at {bucket}: {e}",
