@@ -13,12 +13,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - branch: feat/binance-funding-interval
-            cmd: cargo test -p nautilus-binance --lib test_deserialize_funding_info
-          - branch: fix/lighter-reduce-only-min-notional
-            cmd: cargo test -p nautilus-lighter --lib -- test_reduce_only_skips_min_quantity_and_min_notional test_non_binary
-          - branch: feat/okx-px-amend-type
-            cmd: cargo test -p nautilus-okx --lib -- test_place_order_request_serializes_px_amend_type test_ws_post_order_params_serializes_px_amend_type && cargo check -p nautilus-okx --tests --bins --benches
+          - branch: feat/lighter-update-leverage-py
+            cmd: cargo test -p nautilus-lighter --features python --lib test_build_update_leverage_tx
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,7 +27,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev cmake clang lld
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev cmake clang lld python3-dev
       - uses: Swatinem/rust-cache@v2
       - name: Run targeted check
         run: ${{ matrix.cmd }}
