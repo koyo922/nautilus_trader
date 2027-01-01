@@ -1,0 +1,37 @@
+name: fork-check
+
+on:
+  push:
+    branches:
+      - ci/check-fork
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - branch: feat/binance-funding-interval
+            cmd: cargo test -p nautilus-binance --lib test_deserialize_funding_info
+          - branch: fix/lighter-reduce-only-min-notional
+            cmd: cargo test -p nautilus-lighter --lib -- test_reduce_only_skips_min_quantity_and_min_notional test_non_binary
+          - branch: feat/okx-px-amend-type
+            cmd: cargo test -p nautilus-okx --lib -- test_place_order_request_serializes_px_amend_type test_ws_post_order_params_serializes_px_amend_type && cargo check -p nautilus-okx --tests --bins --benches
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.branch }}
+          fetch-depth: 1
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev cmake clang lld
+      - uses: Swatinem/rust-cache@v2
+      - name: Run targeted check
+        run: ${{ matrix.cmd }}
